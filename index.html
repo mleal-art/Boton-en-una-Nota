@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>En una nota</title>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js"></script>
+<style>
+  body { margin:0; padding:20px; min-height:90vh; background:#14122b; color:#fff; font-family:system-ui,sans-serif; text-align:center; }
+  button, input { font-size:20px; padding:12px 18px; border-radius:10px; border:0; margin:5px; }
+  #cartel { font-size:max(28px,6vw); font-weight:bold; margin:20px 0; padding:25px; border-radius:20px; background:#2a2752; }
+  #boton { width:75vmin; height:75vmin; border-radius:50%; border:10px solid #fff; background:#e0245e; color:#fff;
+           font-size:40px; font-weight:bold; touch-action:manipulation; user-select:none; }
+  #boton:disabled { background:#555; opacity:.5; }
+  #lista div { display:inline-block; background:#2a2752; padding:15px 25px; border-radius:12px; margin:6px; font-size:22px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<!-- Pantalla de la PC -->
+<section id="pc" hidden>
+  <p>Mandales este link:<br><b id="link">Creando la sala…</b></p>
+  <button id="copiar">Copiar link</button>
+  <div id="cartel">Esperando…</div>
+  <button id="arrancar">▶ Arrancar ronda</button>
+  <div id="lista"></div>
+</section>
+
+<!-- Pantalla del celular -->
+<section id="celu" hidden>
+  <div id="entrada">
+    <h2>¿Cómo se llama tu equipo?</h2>
+    <input id="nombre" maxlength="20">
+    <button id="entrar">Entrar</button>
+  </div>
+  <div id="juego" hidden>
+    <h2 id="mensaje">Conectando…</h2>
+    <button id="boton" disabled>¡YA!</button>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const sala = new URLSearchParams(location.search).get('sala');
+
+function guardado(clave) { try { return sessionStorage.getItem(clave); } catch { return null; } }
+function guardar(clave, valor) { try { sessionStorage.setItem(clave, valor); } catch {} }
+
+if (sala) celular(); else computadora();
+
+/* ---------- PC: decide quién tocó primero ---------- */
+function computadora() {
+  $('pc').hidden = false;
+  const codigo = guardado('codigo') || 'nota-' + Math.random().toString(36).slice(2, 8);
+  guardar('codigo', codigo);
+  const link = location.href.split('?')[0] + '?sala=' + codigo;
+  const jugadores = new Map(); // conexión -> nombre
+  let abierta = false;
+
+  const peer = new Peer(codigo);
+  peer.on('open', () => $('link').textContent = link);
+  peer.on('error', e => $('cartel').textContent = 'Error: ' + e.type + '. Recargá la página.');
+
+  const todos = datos => jugadores.forEach((_, c) => c.send(datos));
+  const mostrar = () => $('lista').replaceChildren(...[...jugadores.values()].map(n => {
+    const d = document.createElement('div');
+    d.textContent = '🟢 ' + n;
+    return d;
+  }));
+
+  peer.on('connection', con => {
+    con.on('data', d => {
+      if (d.tipo === 'entrar') {
+        jugadores.set(con, String(d.nombre).slice(0, 20));
+        con.send({ abierta });
+        mostrar();
+      }
+      if (d.tipo === 'tocar' && abierta && jugadores.has(con)) {
+        abierta = false; // el primero cierra la ronda
+        const ganador = jugadores.get(con);
+        $('cartel').textContent = '🔔 ' + ganador;
+        todos({ abierta, ganador });
+      }
+    });
+    con.on('close', () => { jugadores.delete(con); mostrar(); });
+  });
+
+  $('arrancar').onclick = () => {
+    abierta = true;
+    $('cartel').textContent = '🎵 ¡Sonando!';
+    todos({ abierta });
+  };
+  $('copiar').onclick = () => navigator.clipboard.writeText(link);
+}
+
+/* ---------- Celular: es el botón ---------- */
+function celular() {
+  $('celu').hidden = false;
+  $('nombre').value = guardado('nombre') || '';
+
+  $('entrar').onclick = () => {
+    const nombre = $('nombre').value.trim();
+    if (!nombre) return;
+    guardar('nombre', nombre);
+    $('entrada').hidden = true;
+    $('juego').hidden = false;
+
+    const peer = new Peer();
+    const fallo = () => {
+      $('boton').disabled = true;
+      $('mensaje').textContent = 'Sin conexión. Recargá la página.';
+    };
+    peer.on('error', fallo);
+    peer.on('open', () => {
+      const con = peer.connect(sala, { reliable: true });
+      con.on('open', () => con.send({ tipo: 'entrar', nombre }));
+      con.on('close', fallo);
+      con.on('data', d => {
+        $('boton').disabled = !d.abierta;
+        $('mensaje').textContent =
+          d.abierta ? '🎵 ¡Arrancó la ronda!' :
+          d.ganador ? 'Tocó primero: ' + d.ganador : 'Esperando la ronda…';
+      });
+      $('boton').onpointerdown = () => con.send({ tipo: 'tocar' });
+    });
+  };
+}
+</script>
+</body>
+</html>
