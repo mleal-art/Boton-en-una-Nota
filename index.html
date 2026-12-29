@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>En una nota</title>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.18.1/dist/mqtt.min.js"></script>
+<style>
+  body { margin:0; padding:20px; min-height:90vh; background:#14122b; color:#fff; font-family:system-ui,sans-serif; text-align:center; }
+  button, input { font-size:20px; padding:12px 18px; border-radius:10px; border:0; margin:5px; }
+  #cartel { font-size:max(28px,6vw); font-weight:bold; margin:20px 0; padding:25px; border-radius:20px; background:#2a2752; }
+  #boton { width:75vmin; height:75vmin; border-radius:50%; border:10px solid #fff; background:#e0245e; color:#fff;
+           font-size:40px; font-weight:bold; touch-action:manipulation; user-select:none; }
+  #boton:disabled { background:#555; opacity:.5; }
+  #lista div { display:inline-block; background:#2a2752; padding:15px 25px; border-radius:12px; margin:6px; font-size:22px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<!-- Pantalla de la PC -->
+<section id="pc" hidden>
+  <p>Mandales este link:<br><b id="link">Creando la sala…</b></p>
+  <button id="copiar">Copiar link</button>
+  <div id="cartel">Cargando jugadores…</div>
+  <button id="empezar">Empezar juego</button>
+  <div id="controles" hidden>
+    <h2 id="ronda"></h2>
+    <button id="arrancar">▶ Iniciar ronda</button>
+    <button id="correcta" disabled>✔ Correcta (+1)</button>
+    <button id="incorrecta" disabled>✘ Incorrecta</button>
+  </div>
+  <div id="lista"></div>
+</section>
+
+<!-- Pantalla del celular -->
+<section id="celu" hidden>
+  <div id="entrada">
+    <h2>¿Cómo se llama tu equipo?</h2>
+    <input id="nombre" maxlength="20">
+    <button id="entrar">Entrar</button>
+  </div>
+  <div id="juego" hidden>
+    <h2 id="mensaje">Conectando…</h2>
+    <button id="boton" disabled>¡YA!</button>
+  </div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const sala = new URLSearchParams(location.search).get('sala');
+
+function guardado(clave) { try { return sessionStorage.getItem(clave); } catch { return null; } }
+function guardar(clave, valor) { try { sessionStorage.setItem(clave, valor); } catch {} }
+
+// Servidor intermedio gratuito: la PC y los celulares se mandan los mensajes a través de él
+const SERVIDOR = 'wss://broker.emqx.io:8084/mqtt';
+const tema = (codigo, resto) => 'ennota-juego/' + codigo + '/' + resto;
+const azar = () => Math.random().toString(36).slice(2, 10);
+
+if (sala) celular(); else computadora();
+
+/* ---------- PC: decide quién tocó primero ---------- */
+function computadora() {
+  $('pc').hidden = false;
+  const codigo = guardado('codigo') || azar();
+  guardar('codigo', codigo);
+  const link = location.href.split('?')[0] + '?sala=' + codigo;
+  const jugadores = new Map(); // id del celular -> nombre
+  let abierta = false, ganador = null, ronda = 0;
+  const bloqueados = new Set(); // los que ya respondieron mal en esta ronda
+  let puntos = {};              // nombre -> puntos
+  try { puntos = JSON.parse(guardado('puntos')) || {}; } catch {}
+
+  const red = mqtt.connect(SERVIDOR, { clientId: 'pc-' + codigo + azar() });
+  const enviar = (id, datos) => red.publish(tema(codigo, 'celu/' + id), JSON.stringify(datos), { qos: 1 });
+  red.on('connect', () => red.subscribe(tema(codigo, 'pc'), { qos: 1 }, () => {
+    $('link').textContent = link;
+    red.publish(tema(codigo, 'todos'), 'presentense'); // por si recargaste la PC
+  }));
+  red.on('offline', () => $('link').textContent = 'Sin conexión con el servidor. Reintentando…');
+
+  // A cada celular le manda si puede tocar y qué texto mostrar
+  function avisar(texto) {
+    jugadores.forEach((nombre, id) => enviar(id, {
+      abierta: abierta && !bloqueados.has(nombre),
+      texto: bloqueados.has(nombre) && abierta ? 'Ya respondieron en esta ronda' : texto
+    }));
+  }
+
+  // Tabla de posiciones: primero el que más puntos tiene
+  function mostrar() {
+    const filas = [...jugadores.values()].sort((a, b) => (puntos[b] || 0) - (puntos[a] || 0));
+    $('lista').replaceChildren(...filas.map(n => {
+      const d = document.createElement('div');
+      d.textContent = '🟢 ' + n + ': ' + (puntos[n] || 0);
+      return d;
+    }));
+  }
+
+  function elegirGanador(nombre) {
+    ganador = nombre;
+    $('correcta').disabled = $('incorrecta').disabled = !nombre;
+  }
+
+  red.on('message', (_, mensaje) => {
+    let d;
+    try { d = JSON.parse(mensaje); } catch { return; }
+
+    if (d.tipo === 'salir') { jugadores.delete(d.id); mostrar(); return; }
+
+    if (d.tipo === 'entrar') {
+      if (!jugadores.has(d.id)) {
+        const base = String(d.nombre).slice(0, 20);
+        const usados = [...jugadores.values()];
+        let nombre = base, n = 2;
+        while (usados.includes(nombre)) nombre = base + ' ' + n++;
+        jugadores.set(d.id, nombre);
+        mostrar();
+      }
+      const bloqueado = bloqueados.has(jugadores.get(d.id));
+      enviar(d.id, {
+        abierta: abierta && !bloqueado,
+        texto: abierta && !bloqueado ? '🎵 ¡Arrancó la ronda!' : 'Ya estás adentro. Esperando…'
+      });
+    }
+
+    const nombre = jugadores.get(d.id);
+    if (d.tipo === 'tocar' && abierta && nombre && !bloqueados.has(nombre)) {
+      abierta = false; // el primero cierra la ronda
+      elegirGanador(nombre);
+      $('cartel').textContent = '🔔 ' + nombre;
+      avisar('Tocó primero: ' + nombre);
+    }
+  });
+
+  $('empezar').onclick = () => {
+    $('empezar').hidden = true;
+    $('controles').hidden = false;
+    $('cartel').textContent = 'Todo listo';
+  };
+
+  $('arrancar').onclick = () => {
+    abierta = true;
+    bloqueados.clear();
+    elegirGanador(null);
+    $('ronda').textContent = 'Ronda ' + ++ronda;
+    $('arrancar').textContent = '⏭ Siguiente ronda';
+    $('cartel').textContent = '🎵 ¡Sonando!';
+    avisar('🎵 ¡Arrancó la ronda!');
+  };
+
+  $('correcta').onclick = () => {
+    const nombre = ganador;
+    puntos[nombre] = (puntos[nombre] || 0) + 1;
+    guardar('puntos', JSON.stringify(puntos));
+    elegirGanador(null);
+    $('cartel').textContent = '✔ Punto para ' + nombre;
+    mostrar();
+    avisar('Punto para ' + nombre);
+  };
+
+  $('incorrecta').onclick = () => {
+    bloqueados.add(ganador);
+    elegirGanador(null);
+    abierta = true;
+    $('cartel').textContent = '🎵 Siguen los demás';
+    avisar('🎵 ¡Pueden tocar!');
+  };
+
+  $('copiar').onclick = () => navigator.clipboard.writeText(link);
+}
+
+/* ---------- Celular: es el botón ---------- */
+function celular() {
+  $('celu').hidden = false;
+  $('nombre').value = guardado('nombre') || '';
+
+  $('entrar').onclick = () => {
+    const nombre = $('nombre').value.trim();
+    if (!nombre) return;
+    guardar('nombre', nombre);
+    $('entrada').hidden = true;
+    $('juego').hidden = false;
+
+    const id = guardado('id') || azar();
+    guardar('id', id);
+    const red = mqtt.connect(SERVIDOR, {
+      clientId: 'celu-' + sala + id,
+      // Si el celular se desconecta, el servidor avisa a la PC
+      will: { topic: tema(sala, 'pc'), payload: JSON.stringify({ tipo: 'salir', id }), qos: 1 }
+    });
+    const enviar = tipo => red.publish(tema(sala, 'pc'), JSON.stringify({ tipo, id, nombre }), { qos: 1 });
+    let respondio = false, intentos = 0;
+
+    red.on('connect', () => red.subscribe([tema(sala, 'celu/' + id), tema(sala, 'todos')], { qos: 1 }, () => enviar('entrar')));
+
+    // Insiste hasta que la PC conteste
+    setInterval(() => {
+      if (respondio) return;
+      if (red.connected) enviar('entrar');
+      if (++intentos >= 4) $('mensaje').textContent = red.connected
+        ? 'No encuentro la PC. ¿Está abierta? Usá el link nuevo.'
+        : 'No llego al servidor. Probá con otra red.';
+    }, 3000);
+
+    red.on('offline', () => {
+      respondio = false;
+      intentos = 0;
+      $('boton').disabled = true;
+      $('mensaje').textContent = 'Reconectando…';
+    });
+
+    red.on('message', (t, mensaje) => {
+      if (t === tema(sala, 'todos')) return enviar('entrar');
+      const d = JSON.parse(mensaje);
+      respondio = true;
+      $('boton').disabled = !d.abierta;
+      $('mensaje').textContent = d.texto;
+    });
+
+    $('boton').onpointerdown = () => enviar('tocar');
+  };
+}
+</script>
+</body>
+</html>
